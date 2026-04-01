@@ -1,0 +1,845 @@
+---
+title: "Analyse des Sinistres Automobiles — ENSAssuRances"
+author: "Younes Ouloum — ENSAR A1 SD"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    toc_depth: 3
+    theme: flatly
+    highlight: tango
+    code_folding: show
+    number_sections: true
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE,
+                      fig.width = 10, fig.height = 6)
+```
+
+# Contexte
+
+Ce projet porte sur la base de données **Contrats et Sinistres** de la compagnie fictive *ENSAssuRances*. La base Contrats contient environ 320 000 lignes (situations contractuelles sur 5 exercices, 2019-2023) et la base Sinistres contient 72 130 opérations de gestion sur environ 35 000 sinistres uniques.
+
+L'objectif est de structurer, nettoyer, analyser et visualiser ces données pour identifier les facteurs de risque liés aux sinistres automobiles et produire des insights exploitables pour la tarification et la prévention.
+
+# Chargement des donnees et bibliotheques
+
+```{r}
+library(dplyr)
+library(tidyr)
+library(ggplot2)
+library(readr)
+library(readxl)
+library(lubridate)
+library(stringr)
+library(corrplot)
+library(scales)
+library(forcats)
+library(FactoMineR)
+library(factoextra)
+library(cluster)
+library(class)
+
+theme_set(theme_minimal(base_size = 13))
+set.seed(42)
+```
+
+```{r}
+contrat <- read_csv("../data/Contrat.csv", show_col_types = FALSE)
+sinistre <- read_excel("../data/Sinistre.xlsx")
+
+cat("Contrat :", nrow(contrat), "lignes x", ncol(contrat), "colonnes\n")
+cat("Sinistre :", nrow(sinistre), "lignes x", ncol(sinistre), "colonnes\n")
+```
+
+```{r}
+glimpse(contrat)
+```
+
+```{r}
+glimpse(sinistre)
+```
+
+On a bien les 40 colonnes du dictionnaire Contrats et les 8 colonnes du dictionnaire Sinistres. Chaque contrat est identifie par `idxCt` et chaque exercice par `idxYear` (2019 a 2023). Les sinistres sont identifies par `idx_sin` et references dans les contrats via les colonnes `id1_AssBase`, `id1_Ass0km`, etc.
+
+---
+
+# VOLET 1 — Ingenierie des donnees
+
+## Manipulation de donnees tabulaires
+
+### group_by + summarise
+
+On calcule les statistiques cles par exercice pour avoir une vue d'ensemble.
+
+```{r}
+resume_annee <- contrat %>%
+  group_by(idxYear) %>%
+  summarise(
+    nb_contrats = n(),
+    nb_contrats_uniques = n_distinct(idxCt),
+    age_moyen_conducteur = mean(drv1Age, na.rm = TRUE),
+    age_moyen_vehicule = mean(vhAge, na.rm = TRUE),
+    cotisation_moy = mean(COT_AssBase, na.rm = TRUE),
+    .groups = "drop"
+  )
+resume_annee
+```
+
+```{r}
+# resume par segment de vehicule
+resume_segment <- contrat %>%
+  group_by(vhSegment) %>%
+  summarise(
+    nb = n(),
+    pct = n() / nrow(contrat) * 100,
+    age_vh_moy = mean(vhAge, na.rm = TRUE),
+    valeur_moy = mean(vhValue, na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  arrange(desc(nb))
+resume_segment
+```
+
+### filter
+
+```{r}
+# vehicules electriques/hybrides
+electriques <- contrat %>% filter(vhEnergy == "Electrique/Hybride")
+cat("Vehicules electriques/hybrides :", nrow(electriques),
+    "(", round(nrow(electriques)/nrow(contrat)*100, 1), "%)\n")
+
+# jeunes conducteurs (moins de 25 ans)
+jeunes <- contrat %>% filter(drv1Age < 25)
+cat("Jeunes conducteurs (<25 ans) :", nrow(jeunes),
+    "(", round(nrow(jeunes)/nrow(contrat)*100, 1), "%)\n")
+
+# contrats petit rouleur
+petit_rouleur <- contrat %>% filter(ctKM == "O")
+cat("Contrats petit rouleur :", nrow(petit_rouleur),
+    "(", round(nrow(petit_rouleur)/nrow(contrat)*100, 1), "%)\n")
+```
+
+### mutate — creation de variables
+
+```{r}
+contrat <- contrat %>%
+  mutate(
+    # classes d'age du conducteur
+    classe_age = case_when(
+      drv1Age < 25 ~ "18-24",
+      drv1Age < 35 ~ "25-34",
+      drv1Age < 50 ~ "35-49",
+      drv1Age < 65 ~ "50-64",
+      TRUE ~ "65+"
+    ),
+    # classes d'age du vehicule
+    classe_vh = case_when(
+      vhAge < 3 ~ "Neuf (<3 ans)",
+      vhAge < 8 ~ "Recent (3-7 ans)",
+      vhAge < 15 ~ "Mature (8-14 ans)",
+      TRUE ~ "Ancien (15+ ans)"
+    ),
+    # indicateur : a eu au moins un sinistre AssBase
+    a_sinistre = !is.na(id1_AssBase),
+    # nombre total de sinistres sur la situation
+    nb_sin_situation = (!is.na(id1_AssBase)) + (!is.na(id1_Ass0km)) + (!is.na(id1_AssVHR)) +
+                       (!is.na(id2_AssBase)) + (!is.na(id2_Ass0km)) + (!is.na(id2_AssVHR)) +
+                       (!is.na(id3_AssBase)) + (!is.na(id3_Ass0km)) + (!is.na(id3_AssVHR)),
+    # cotisation totale
+    cotisation_totale = COT_AssBase + COT_Ass0km + COT_AssVHR,
+    # dates
+    dt_debut = as.Date(sitStartDate),
+    dt_fin = as.Date(sitEndDate)
+  )
+
+cat("Nouvelles variables creees\n")
+table(contrat$classe_age)
+```
+
+### arrange (order_by)
+
+```{r}
+# top 10 des vehicules les plus chers
+contrat %>%
+  select(idxCt, vhMarque, vhSegment, vhValue, vhAge) %>%
+  arrange(desc(vhValue)) %>%
+  head(10)
+```
+
+### Detection des incoherences et doublons
+
+```{r}
+cat("=== Detection des incoherences ===\n\n")
+
+# doublons exacts
+cat("1. Doublons exacts :", sum(duplicated(contrat)), "\n")
+
+# meme contrat + meme annee = doublon logique
+doublons_logiques <- contrat %>% group_by(idxCt, idxYear) %>% filter(n() > 1)
+cat("2. Doublons (idxCt + idxYear) :", nrow(doublons_logiques), "\n")
+
+# age conducteur aberrant
+cat("3. Age conducteur < 18 :", sum(contrat$drv1Age < 18, na.rm = TRUE), "\n")
+cat("   Age conducteur > 100 :", sum(contrat$drv1Age > 100, na.rm = TRUE), "\n")
+
+# age vehicule negatif
+cat("4. Age vehicule < 0 :", sum(contrat$vhAge < 0, na.rm = TRUE), "\n")
+
+# valeur vehicule = 0
+cat("5. Valeur vehicule = 0 :", sum(contrat$vhValue == 0, na.rm = TRUE), "\n")
+
+# cotisation negative
+cat("6. Cotisation negative :", sum(contrat$COT_AssBase < 0, na.rm = TRUE), "\n")
+
+# exposition hors [0,1]
+cat("7. Exposition hors [0,1] :", sum(contrat$sitExpo < 0 | contrat$sitExpo > 1, na.rm = TRUE), "\n")
+```
+
+## Recodage et transformation
+
+```{r}
+# recodage des modalites
+contrat <- contrat %>%
+  mutate(
+    sexe_label = recode(drv1Sex, "H" = "Homme", "F" = "Femme"),
+    permis_label = recode(drv1DriveLicenceType,
+                          "Traditionnel" = "Traditionnel",
+                          "Cond Accompagnée" = "Conduite accompagnee"),
+    formule_label = recode(ctFrm,
+                           "Mini" = "Tiers",
+                           "Med1" = "Tiers+",
+                           "Med2" = "Intermediaire",
+                           "Maxi" = "Tous risques"),
+    usage_label = recode(ctUsage, "Pri" = "Prive", "Pro" = "Professionnel"),
+    km_label = recode(ctKM, "O" = "Petit rouleur", "N" = "Standard")
+  )
+
+cat("Recodage effectue\n")
+table(contrat$formule_label)
+```
+
+```{r}
+# agregation par annee et segment
+agg_annee_segment <- contrat %>%
+  group_by(idxYear, vhSegment) %>%
+  summarise(
+    nb = n(),
+    taux_sinistre = mean(a_sinistre) * 100,
+    cotisation_moy = mean(COT_AssBase, na.rm = TRUE),
+    .groups = "drop"
+  )
+agg_annee_segment %>% head(12)
+```
+
+## Jointure de donnees
+
+La jointure entre Contrats et Sinistres n'est pas directe : les identifiants de sinistres sont stockes en colonnes dans la table Contrats (`id1_AssBase`, `id2_AssBase`, etc.). Il faut d'abord les pivoter en format long avec `pivot_longer`, puis faire la jointure.
+
+```{r}
+# etape 1 : pivoter les colonnes d'ID sinistre en format long
+# on selectionne explicitement les colonnes de sinistre (pas idxCt ni idxYear)
+sin_id_cols <- c("id1_AssBase", "id1_Ass0km", "id1_AssVHR",
+                 "id2_AssBase", "id2_Ass0km", "id2_AssVHR",
+                 "id3_AssBase", "id3_Ass0km", "id3_AssVHR")
+
+contrat_sins <- contrat %>%
+  select(idxCt, idxYear, all_of(sin_id_cols)) %>%
+  mutate(across(all_of(sin_id_cols), as.character)) %>%
+  pivot_longer(
+    cols = all_of(sin_id_cols),
+    names_to = "col_sinistre",
+    values_to = "idx_sin",
+    values_drop_na = TRUE
+  )
+cat("Apres pivot_longer :", nrow(contrat_sins), "lignes\n")
+head(contrat_sins)
+```
+
+```{r}
+# etape 2 : prendre la derniere operation de gestion par sinistre
+sinistre_dernier <- sinistre %>%
+  group_by(idx_sin) %>%
+  slice_max(order_by = gest_sin, n = 1, with_ties = FALSE) %>%
+  ungroup()
+cat("Sinistres uniques (derniere gestion) :", nrow(sinistre_dernier), "\n")
+```
+
+```{r}
+# etape 3 : jointures
+
+# LEFT JOIN : tous les sinistres references dans contrat, meme sans detail
+left_j <- contrat_sins %>% left_join(sinistre_dernier, by = "idx_sin")
+cat("LEFT JOIN :", nrow(left_j), "lignes, NaN mt_eval :", sum(is.na(left_j$mt_eval)), "\n")
+
+# INNER JOIN : seulement les sinistres presents dans les deux tables
+inner_j <- contrat_sins %>% inner_join(sinistre_dernier, by = "idx_sin")
+cat("INNER JOIN :", nrow(inner_j), "lignes\n")
+
+# RIGHT JOIN : tous les sinistres, meme sans contrat associe
+right_j <- contrat_sins %>% right_join(sinistre_dernier, by = "idx_sin")
+cat("RIGHT JOIN :", nrow(right_j), "lignes, NaN idxCt :", sum(is.na(right_j$idxCt)), "\n")
+
+# FULL JOIN
+full_j <- contrat_sins %>% full_join(sinistre_dernier, by = "idx_sin")
+cat("FULL JOIN :", nrow(full_j), "lignes\n")
+```
+
+Le LEFT JOIN est le plus adapte : on garde tous les sinistres references dans nos contrats et on enrichit avec les details (montants, dates). Les sinistres sans correspondance (NaN dans mt_eval) sont ceux dont l'identifiant n'apparait pas dans la table Sinistre.
+
+## Structures de controle et flux
+
+```{r}
+# if/else avec sapply
+classifier_risque <- function(nb_sin) {
+  if (nb_sin == 0) "Sans sinistre"
+  else if (nb_sin == 1) "Risque faible"
+  else if (nb_sin == 2) "Risque modere"
+  else "Risque eleve"
+}
+contrat$risque <- sapply(contrat$nb_sin_situation, classifier_risque)
+table(contrat$risque)
+```
+
+```{r}
+# switch
+type_garantie <- function(formule) {
+  switch(formule,
+    "Mini" = "Responsabilite civile",
+    "Med1" = "RC + vol + incendie",
+    "Med2" = "RC + vol + incendie + bris",
+    "Maxi" = "Tous risques",
+    "Inconnu"
+  )
+}
+# test
+sapply(c("Mini", "Med1", "Med2", "Maxi"), type_garantie)
+```
+
+```{r}
+# boucle for : evolution par annee
+cat("Evolution annuelle :\n")
+for (an in sort(unique(contrat$idxYear))) {
+  sub <- contrat %>% filter(idxYear == an)
+  taux <- mean(sub$a_sinistre) * 100
+  cat(sprintf("  %d : %d contrats, taux sinistre = %.1f%%\n", an, nrow(sub), taux))
+}
+```
+
+```{r}
+# boucle while : seuil de cotisation pour 80% du portefeuille
+seuil <- 0
+while (mean(contrat$COT_AssBase <= seuil) < 0.80) {
+  seuil <- seuil + 1
+}
+cat("80% des contrats ont une cotisation AssBase <=", seuil, "EUR\n")
+```
+
+```{r}
+# apply / lapply / sapply
+cols_num <- c("drv1Age", "drv1DriveLicenceAge", "vhAge", "vhWeight", "vhDIN", "vhValue")
+
+# sapply : moyennes
+cat("Moyennes (sapply) :\n")
+print(sapply(contrat[cols_num], mean, na.rm = TRUE))
+
+# lapply : ecarts-types (retourne une liste)
+cat("\nEcarts-types (lapply) :\n")
+print(lapply(contrat[cols_num], sd, na.rm = TRUE))
+
+# apply sur lignes : somme des cotisations par ligne
+contrat$cot_check <- apply(contrat[, c("COT_AssBase", "COT_Ass0km", "COT_AssVHR")], 1, sum)
+cat("\nVerification cotisation totale (apply sur lignes) :\n")
+cat("Max difference :", max(abs(contrat$cotisation_totale - contrat$cot_check)), "\n")
+```
+
+## Gestion des dates
+
+```{r}
+# conversion des dates
+contrat <- contrat %>%
+  mutate(
+    dt_debut = as.Date(sitStartDate),
+    dt_fin = as.Date(sitEndDate),
+    annee_debut = year(dt_debut),
+    mois_debut = month(dt_debut),
+    duree_jours = as.numeric(dt_fin - dt_debut)
+  )
+
+cat("Duree moyenne des situations :", round(mean(contrat$duree_jours, na.rm = TRUE)), "jours\n")
+cat("Repartition par annee de debut :\n")
+table(contrat$annee_debut)
+```
+
+```{r}
+# dates des sinistres
+sinistre <- sinistre %>%
+  mutate(
+    dt_surv = as.Date(surv_sin),
+    dt_decl = as.Date(decl_sin),
+    dt_clo = as.Date(clo_sin),
+    dt_gest = as.Date(gest_sin),
+    delai_declaration = as.numeric(dt_decl - dt_surv),
+    delai_cloture = as.numeric(dt_clo - dt_surv),
+    annee_surv = year(dt_surv),
+    mois_surv = month(dt_surv)
+  )
+
+cat("Delai moyen de declaration :", round(mean(sinistre$delai_declaration, na.rm = TRUE), 1), "jours\n")
+cat("Delai moyen de cloture :", round(mean(sinistre$delai_cloture, na.rm = TRUE), 1), "jours\n")
+```
+
+## Valeurs manquantes
+
+```{r}
+# bilan des NA
+na_bilan <- data.frame(
+  variable = names(contrat),
+  nb_na = sapply(contrat, function(x) sum(is.na(x))),
+  pct_na = sapply(contrat, function(x) round(sum(is.na(x)) / length(x) * 100, 2))
+) %>%
+  filter(nb_na > 0) %>%
+  arrange(desc(pct_na))
+
+na_bilan
+```
+
+```{r}
+# visualisation
+ggplot(na_bilan %>% head(15), aes(x = reorder(variable, pct_na), y = pct_na)) +
+  geom_col(fill = ifelse(na_bilan$pct_na[1:min(15, nrow(na_bilan))] > 50, "#d32f2f", "#ff9800")) +
+  coord_flip() +
+  labs(title = "Taux de valeurs manquantes", x = "", y = "% NA") +
+  theme_minimal()
+```
+
+Les colonnes `id2_*` et `id3_*` ont beaucoup de NaN, c'est normal : la plupart des contrats n'ont pas 2 ou 3 sinistres. Ce ne sont pas des "vrais" manquants mais des absences de sinistre.
+
+```{r}
+# NA dans la table sinistres
+cat("Sinistre - NA par colonne :\n")
+sapply(sinistre, function(x) sum(is.na(x)))
+```
+
+La colonne `clo_sin` (date de cloture) a beaucoup de NA : les sinistres pas encore clos.
+
+## Donnees spatiales
+
+```{r}
+# les 20 codes INSEE les plus frequents
+top_insee <- contrat %>%
+  count(ctINSEE, sort = TRUE) %>%
+  head(20)
+
+ggplot(top_insee, aes(x = reorder(ctINSEE, n), y = n)) +
+  geom_col(fill = "steelblue") +
+  coord_flip() +
+  labs(title = "Top 20 communes (code INSEE)", x = "Code INSEE", y = "Nombre de contrats")
+```
+
+```{r}
+# taux de sinistre par zone (premiers 2 chiffres du code INSEE = departement)
+contrat <- contrat %>%
+  mutate(departement = substr(ctINSEE, 1, 2))
+
+dept_risque <- contrat %>%
+  group_by(departement) %>%
+  summarise(
+    nb_contrats = n(),
+    taux_sinistre = mean(a_sinistre) * 100,
+    .groups = "drop"
+  ) %>%
+  filter(nb_contrats >= 100) %>%
+  arrange(desc(taux_sinistre))
+
+cat("Top 10 departements les plus sinistres :\n")
+dept_risque %>% head(10)
+```
+
+---
+
+# VOLET 2 — Analyse et visualisation
+
+Les consignes demandent 12 visualisations specifiques. On les produit toutes avec ggplot2.
+
+## 1. Total de sinistres par annee
+
+```{r}
+sin_par_annee <- sinistre %>%
+  filter(!is.na(annee_surv)) %>%
+  group_by(annee_surv) %>%
+  summarise(nb = n_distinct(idx_sin), .groups = "drop")
+
+ggplot(sin_par_annee, aes(x = annee_surv, y = nb)) +
+  geom_col(fill = "#2196F3") +
+  geom_text(aes(label = nb), vjust = -0.5) +
+  labs(title = "Nombre de sinistres uniques par annee", x = "Annee", y = "Nombre") +
+  scale_x_continuous(breaks = sin_par_annee$annee_surv)
+```
+
+## 2. Distribution des contrats par exercice
+
+```{r}
+ggplot(contrat, aes(x = factor(idxYear))) +
+  geom_bar(fill = "#4CAF50") +
+  geom_text(stat = "count", aes(label = after_stat(count)), vjust = -0.5) +
+  labs(title = "Distribution des contrats par exercice", x = "Exercice", y = "Nombre")
+```
+
+## 3. Repartition des types de vehicules
+
+```{r}
+ggplot(contrat, aes(x = fct_infreq(vhSegment), fill = vhSegment)) +
+  geom_bar() +
+  geom_text(stat = "count", aes(label = after_stat(count)), vjust = -0.5) +
+  labs(title = "Repartition par segment de vehicule", x = "", y = "Nombre") +
+  theme(legend.position = "none")
+```
+
+## 4. Repartition selon l'alimentation
+
+```{r}
+ggplot(contrat, aes(x = fct_infreq(vhEnergy), fill = vhEnergy)) +
+  geom_bar() +
+  geom_text(stat = "count", aes(label = after_stat(count)), vjust = -0.5) +
+  labs(title = "Repartition par alimentation", x = "", y = "Nombre") +
+  scale_fill_manual(values = c("Essence" = "#FF9800", "Diesel" = "#607D8B",
+                                "Electrique/Hybride" = "#4CAF50")) +
+  theme(legend.position = "none")
+```
+
+## 5. Distribution par groupe de vehicule
+
+```{r}
+ggplot(contrat, aes(x = factor(vhGroup))) +
+  geom_bar(fill = "#795548") +
+  labs(title = "Distribution par groupe de vehicule", x = "Groupe", y = "Nombre") +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+```
+
+## 6. Option petit rouleur
+
+```{r}
+km_counts <- contrat %>% count(km_label) %>% mutate(pct = round(n / sum(n) * 100, 1))
+
+ggplot(km_counts, aes(x = km_label, y = n, fill = km_label)) +
+  geom_col() +
+  geom_text(aes(label = paste0(n, "\n(", pct, "%)")), vjust = -0.3) +
+  labs(title = "Contrats avec/sans option Petit Rouleur", x = "", y = "Nombre") +
+  scale_fill_manual(values = c("Petit rouleur" = "#4CAF50", "Standard" = "#9E9E9E")) +
+  theme(legend.position = "none")
+```
+
+## 7. Sinistres en fonction de l'age du societaire
+
+```{r}
+ggplot(contrat, aes(x = classe_age, y = nb_sin_situation, fill = classe_age)) +
+  geom_boxplot() +
+  labs(title = "Nombre de sinistres selon l'age du conducteur",
+       x = "Classe d'age", y = "Nombre de sinistres") +
+  theme(legend.position = "none")
+```
+
+```{r}
+# taux de sinistre par tranche d'age
+taux_age <- contrat %>%
+  group_by(classe_age) %>%
+  summarise(
+    nb = n(),
+    taux = mean(a_sinistre) * 100,
+    .groups = "drop"
+  )
+
+ggplot(taux_age, aes(x = classe_age, y = taux, fill = classe_age)) +
+  geom_col() +
+  geom_text(aes(label = paste0(round(taux, 1), "%")), vjust = -0.5) +
+  labs(title = "Taux de sinistralite par tranche d'age", x = "", y = "Taux (%)") +
+  theme(legend.position = "none")
+```
+
+## 8. Sinistres selon antecedents
+
+```{r}
+taux_ant <- contrat %>%
+  group_by(claimsAnt) %>%
+  summarise(
+    nb = n(),
+    taux_sin = mean(a_sinistre) * 100,
+    .groups = "drop"
+  )
+
+ggplot(taux_ant, aes(x = factor(claimsAnt), y = taux_sin, fill = factor(claimsAnt))) +
+  geom_col() +
+  geom_text(aes(label = paste0(round(taux_sin, 1), "%")), vjust = -0.5) +
+  labs(title = "Taux de sinistralite selon le nombre de sinistres anterieurs",
+       x = "Sinistres anterieurs", y = "Taux (%)") +
+  theme(legend.position = "none")
+```
+
+## 9. Sinistres par segment commercial
+
+```{r}
+taux_segment <- contrat %>%
+  group_by(vhSegment) %>%
+  summarise(
+    nb = n(),
+    taux_sin = mean(a_sinistre) * 100,
+    nb_sin_moy = mean(nb_sin_situation),
+    .groups = "drop"
+  )
+
+ggplot(taux_segment, aes(x = reorder(vhSegment, -taux_sin), y = taux_sin, fill = vhSegment)) +
+  geom_col() +
+  geom_text(aes(label = paste0(round(taux_sin, 1), "%")), vjust = -0.5) +
+  labs(title = "Taux de sinistralite par segment", x = "", y = "Taux (%)") +
+  theme(legend.position = "none")
+```
+
+## 10. Vehicules a risque eleve
+
+```{r}
+# identification des vehicules a risque : croisement marque x segment
+risque_marque <- contrat %>%
+  group_by(vhMarque, vhSegment) %>%
+  summarise(
+    nb = n(),
+    taux = mean(a_sinistre) * 100,
+    .groups = "drop"
+  ) %>%
+  filter(nb >= 100) %>%
+  arrange(desc(taux))
+
+ggplot(risque_marque %>% head(15),
+       aes(x = reorder(paste(vhMarque, vhSegment, sep = " - "), taux), y = taux)) +
+  geom_col(fill = "#d32f2f") +
+  coord_flip() +
+  labs(title = "Top 15 combinaisons marque-segment les plus sinistrees",
+       x = "", y = "Taux de sinistralite (%)")
+```
+
+## 11. Sinistres selon le sexe
+
+```{r}
+taux_sexe <- contrat %>%
+  group_by(sexe_label) %>%
+  summarise(
+    nb_contrats = n(),
+    nb_sinistres = sum(a_sinistre),
+    taux = mean(a_sinistre) * 100,
+    .groups = "drop"
+  )
+
+ggplot(taux_sexe, aes(x = sexe_label, y = taux, fill = sexe_label)) +
+  geom_col(width = 0.5) +
+  geom_text(aes(label = paste0(round(taux, 1), "% (n=", nb_sinistres, ")")), vjust = -0.5) +
+  labs(title = "Taux de sinistralite selon le sexe", x = "", y = "Taux (%)") +
+  scale_fill_manual(values = c("Homme" = "#2196F3", "Femme" = "#E91E63")) +
+  theme(legend.position = "none")
+```
+
+## 12. Zones geographiques a risque
+
+```{r}
+# carte par departement
+dept_map <- contrat %>%
+  group_by(departement) %>%
+  summarise(
+    nb = n(),
+    taux = mean(a_sinistre) * 100,
+    .groups = "drop"
+  ) %>%
+  filter(nb >= 50)
+
+ggplot(dept_map, aes(x = reorder(departement, -taux), y = taux)) +
+  geom_col(aes(fill = taux)) +
+  scale_fill_gradient(low = "#C8E6C9", high = "#B71C1C") +
+  labs(title = "Taux de sinistralite par departement",
+       x = "Departement", y = "Taux (%)") +
+  theme(axis.text.x = element_text(angle = 90, size = 6), legend.position = "none")
+```
+
+---
+
+# Analyse multivariee
+
+## Correlations
+
+```{r}
+vars_num <- contrat %>%
+  select(drv1Age, drv1DriveLicenceAge, vhAge, vhWeight, vhDIN, vhValue,
+         sitExpo, COT_AssBase, nb_sin_situation) %>%
+  drop_na()
+
+corrplot(cor(vars_num), method = "color", type = "upper",
+         tl.cex = 0.8, addCoef.col = "black", number.cex = 0.6,
+         title = "Matrice de correlations", mar = c(0,0,2,0))
+```
+
+## ACP
+
+L'ACP sur les variables numeriques du portefeuille permet d'identifier les dimensions principales de variabilite.
+
+En ACP normee, la k-ieme composante principale est $y_k = X_c u_k$ ou $u_k$ est le vecteur propre associe a $\lambda_k$. La variance expliquee par l'axe k est $\lambda_k / \sum \lambda_j$.
+
+```{r}
+acp_data <- contrat %>%
+  select(drv1Age, drv1DriveLicenceAge, vhAge, vhWeight, vhDIN, vhValue, COT_AssBase) %>%
+  drop_na()
+set.seed(42)
+acp_data <- acp_data[sample(nrow(acp_data), min(10000, nrow(acp_data))), ]
+
+res_acp <- PCA(acp_data, graph = FALSE)
+
+# eboulis
+fviz_eig(res_acp, addlabels = TRUE) +
+  labs(title = "Eboulis des valeurs propres")
+```
+
+```{r}
+# cercle des correlations
+fviz_pca_var(res_acp, col.var = "contrib",
+             gradient.cols = c("blue", "yellow", "red")) +
+  labs(title = "Cercle des correlations — ACP")
+```
+
+```{r}
+# projection des individus colores par segment
+acp_subset <- contrat %>%
+  select(drv1Age, drv1DriveLicenceAge, vhAge, vhWeight, vhDIN, vhValue, COT_AssBase, vhSegment) %>%
+  drop_na()
+set.seed(42)
+acp_idx <- sample(nrow(acp_subset), min(10000, nrow(acp_subset)))
+acp_sample <- acp_subset[acp_idx, ]
+
+res_acp <- PCA(acp_sample[, 1:7], graph = FALSE)
+ind_coords <- as.data.frame(res_acp$ind$coord[, 1:2])
+ind_coords$segment <- acp_sample$vhSegment
+
+ggplot(ind_coords, aes(x = Dim.1, y = Dim.2, color = segment)) +
+  geom_point(alpha = 0.3, size = 1) +
+  labs(title = "Projection des individus (ACP)", x = "PC1", y = "PC2")
+```
+
+## Clustering
+
+On cherche des profils de contrats par K-means.
+
+$W = \sum_{k=1}^{K} \sum_{i \in C_k} \|x_i - \mu_k\|^2$
+
+```{r}
+clust_data <- contrat %>%
+  select(drv1Age, vhAge, vhValue, COT_AssBase, nb_sin_situation) %>%
+  drop_na()
+set.seed(42)
+clust_data <- scale(clust_data[sample(nrow(clust_data), min(10000, nrow(clust_data))), ])
+
+# methode du coude
+fviz_nbclust(clust_data, kmeans, method = "wss", k.max = 8) +
+  labs(title = "Methode du coude")
+```
+
+```{r}
+# silhouette
+fviz_nbclust(clust_data, kmeans, method = "silhouette", k.max = 8) +
+  labs(title = "Score silhouette")
+```
+
+```{r}
+# k-means avec k=3
+km <- kmeans(clust_data, centers = 3, nstart = 25)
+fviz_cluster(km, data = clust_data, geom = "point", pointsize = 1, alpha = 0.3) +
+  labs(title = "Clusters K-means (k=3)")
+```
+
+```{r}
+# CAH
+hc_sample <- clust_data[sample(nrow(clust_data), min(2000, nrow(clust_data))), ]
+hc <- hclust(dist(hc_sample), method = "ward.D2")
+fviz_dend(hc, k = 4, cex = 0.4, rect = TRUE) +
+  labs(title = "Dendrogramme CAH (Ward)")
+```
+
+## Tests statistiques
+
+La p-valeur est definie comme $p = P_{H_0}(|T| \geq |t_{obs}|)$.
+
+```{r}
+cat(strrep("=", 60), "\n")
+cat("TESTS STATISTIQUES\n")
+cat(strrep("=", 60), "\n\n")
+
+# 1. Chi2 : sexe et sinistralite sont-ils lies ?
+ct_chi <- table(contrat$drv1Sex, contrat$a_sinistre)
+chi_test <- chisq.test(ct_chi)
+cat("1. Chi2 — Sexe x Sinistre\n")
+cat("   chi2 =", round(chi_test$statistic, 1), ", p =", format(chi_test$p.value, scientific = TRUE), "\n\n")
+
+# 2. ANOVA : la cotisation differe-t-elle selon le segment ?
+anova_cot <- aov(COT_AssBase ~ vhSegment, data = contrat)
+cat("2. ANOVA — Cotisation ~ Segment\n")
+print(summary(anova_cot))
+
+# 3. Kruskal-Wallis : taux sinistre selon formule
+cat("\n3. Kruskal-Wallis — nb sinistres ~ Formule\n")
+kw <- kruskal.test(nb_sin_situation ~ ctFrm, data = contrat)
+cat("   H =", round(kw$statistic, 1), ", p =", format(kw$p.value, scientific = TRUE), "\n\n")
+
+# 4. Shapiro-Wilk : normalite de la cotisation
+cat("4. Shapiro-Wilk — Normalite de COT_AssBase (n=1000)\n")
+sw <- shapiro.test(sample(contrat$COT_AssBase, 1000))
+cat("   W =", round(sw$statistic, 4), ", p =", format(sw$p.value, scientific = TRUE), "\n")
+
+# 5. Spearman : correlation age conducteur / nb sinistres
+sp <- cor.test(contrat$drv1Age, contrat$nb_sin_situation, method = "spearman")
+cat("\n5. Spearman — Age conducteur vs Nb sinistres\n")
+cat("   rho =", round(sp$estimate, 4), ", p =", format(sp$p.value, scientific = TRUE), "\n")
+```
+
+---
+
+# Aide a la decision
+
+```{r}
+cat(strrep("=", 60), "\n")
+cat("SYNTHESE — FACTEURS DE RISQUE\n")
+cat(strrep("=", 60), "\n\n")
+
+profil <- contrat %>%
+  group_by(vhSegment, vhEnergy, classe_age) %>%
+  summarise(
+    nb = n(),
+    taux_sin = mean(a_sinistre) * 100,
+    cotisation_moy = mean(COT_AssBase, na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  filter(nb >= 200) %>%
+  arrange(desc(taux_sin))
+
+cat("Top 10 profils les plus sinistres :\n")
+print(profil %>% head(10))
+```
+
+## Recommandations
+
+```{r}
+cat("
+RECOMMANDATIONS POUR ENSAssuRances :
+
+1. JEUNES CONDUCTEURS : taux de sinistralite plus eleve chez les 18-24 ans
+   -> Adapter la tarification et proposer des formations
+
+2. ANTECEDENTS : forte correlation entre sinistres anterieurs et risque futur
+   -> Renforcer le malus pour claimsAnt >= 2
+
+3. SEGMENTS A RISQUE : certaines combinaisons marque-segment sont plus sinistrees
+   -> Cibler la prevention et ajuster les primes
+
+4. OPTION PETIT ROULEUR : analyser si le taux est reellement plus faible
+   -> Verifier la coherence kilometrique
+
+5. ENERGIE : comparer la sinistralite electrique vs thermique
+   -> Les vehicules electriques/hybrides ont un profil specifique
+")
+```
