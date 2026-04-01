@@ -1,5 +1,5 @@
 ---
-title: "ENSAssuRances — Tableau de Bord Sinistralite"
+title: "ENSAssuRances — Tableau de Bord Sinistralité"
 output:
   flexdashboard::flex_dashboard:
     orientation: columns
@@ -12,12 +12,15 @@ library(flexdashboard)
 library(dplyr)
 library(ggplot2)
 library(readr)
+library(readxl)
 library(scales)
 library(forcats)
 
 theme_set(theme_minimal(base_size = 11))
 
 contrat <- read_csv("../data/Contrat.csv", show_col_types = FALSE)
+sinistre <- read_excel("../data/Sinistre.xlsx")
+
 contrat <- contrat %>%
   mutate(
     a_sinistre = !is.na(id1_AssBase),
@@ -29,11 +32,24 @@ contrat <- contrat %>%
       drv1Age < 50 ~ "35-49", drv1Age < 65 ~ "50-64", TRUE ~ "65+"
     ),
     sexe = recode(drv1Sex, "H" = "Homme", "F" = "Femme"),
-    departement = substr(ctINSEE, 1, 2)
+    departement = substr(ctINSEE, 1, 2),
+    formule = recode(ctFrm, "Mini" = "Tiers", "Med1" = "Tiers+",
+                     "Med2" = "Intermédiaire", "Maxi" = "Tous risques"),
+    km_label = recode(ctKM, "O" = "Petit rouleur", "N" = "Standard")
   )
+
+# Dernière gestion par sinistre
+sinistre_dernier <- sinistre %>%
+  mutate(annee_surv = lubridate::year(surv_sin)) %>%
+  group_by(idx_sin) %>%
+  slice_max(order_by = gest_sin, n = 1, with_ties = FALSE) %>%
+  ungroup()
+
+nb_sinistres_uniques <- n_distinct(sinistre$idx_sin)
+cout_moyen <- round(mean(sinistre_dernier$mt_eval, na.rm = TRUE), 0)
 ```
 
-Column {data-width=350}
+Column {data-width=300}
 -----------------------------------------------------------------------
 
 ### Contrats dans le portefeuille
@@ -48,7 +64,19 @@ valueBox(format(nrow(contrat), big.mark = " "), icon = "fa-file-contract", color
 valueBox(format(n_distinct(contrat$idxCt), big.mark = " "), icon = "fa-id-card", color = "info")
 ```
 
-### Taux de sinistralite global
+### Sinistres uniques
+
+```{r}
+valueBox(format(nb_sinistres_uniques, big.mark = " "), icon = "fa-car-crash", color = "warning")
+```
+
+### Coût moyen évalué par sinistre
+
+```{r}
+valueBox(paste0(format(cout_moyen, big.mark = " "), " €"), icon = "fa-euro-sign", color = "danger")
+```
+
+### Taux de sinistralité global
 
 ```{r}
 taux <- round(mean(contrat$a_sinistre) * 100, 1)
@@ -56,88 +84,97 @@ gauge(taux, min = 0, max = 30, symbol = "%",
       gaugeSectors(success = c(0, 8), warning = c(8, 15), danger = c(15, 30)))
 ```
 
-### Sinistres par segment
+Column {data-width=350}
+-----------------------------------------------------------------------
+
+### Sinistralité par segment
 
 ```{r}
 taux_seg <- contrat %>%
   group_by(vhSegment) %>%
-  summarise(taux = mean(a_sinistre)*100, .groups = "drop")
+  summarise(taux = round(mean(a_sinistre) * 100, 1), .groups = "drop")
 
 ggplot(taux_seg, aes(x = reorder(vhSegment, -taux), y = taux, fill = vhSegment)) +
-  geom_col() +
-  geom_text(aes(label = paste0(round(taux,1), "%")), vjust = -0.3, size = 3) +
+  geom_col(width = 0.7) +
+  geom_text(aes(label = paste0(taux, "%")), vjust = -0.3, size = 3) +
   labs(x = "", y = "Taux (%)") +
+  scale_y_continuous(expand = expansion(mult = c(0, 0.12))) +
+  theme(legend.position = "none", axis.text.x = element_text(angle = 30, hjust = 1))
+```
+
+### Sinistralité par âge
+
+```{r}
+taux_age <- contrat %>%
+  group_by(classe_age) %>%
+  summarise(taux = round(mean(a_sinistre) * 100, 1), .groups = "drop")
+
+ggplot(taux_age, aes(x = classe_age, y = taux, fill = classe_age)) +
+  geom_col(width = 0.6) +
+  geom_text(aes(label = paste0(taux, "%")), vjust = -0.3, size = 3.5) +
+  labs(x = "", y = "Taux (%)") +
+  scale_fill_brewer(palette = "Set2") +
+  scale_y_continuous(expand = expansion(mult = c(0, 0.12))) +
+  theme(legend.position = "none")
+```
+
+### Sinistralité par sexe
+
+```{r}
+taux_sexe <- contrat %>%
+  group_by(sexe) %>%
+  summarise(taux = round(mean(a_sinistre) * 100, 1), nb = sum(a_sinistre), .groups = "drop")
+
+ggplot(taux_sexe, aes(x = sexe, y = taux, fill = sexe)) +
+  geom_col(width = 0.4) +
+  geom_text(aes(label = paste0(taux, "%")), vjust = -0.3, size = 4) +
+  scale_fill_manual(values = c("Homme" = "#2196F3", "Femme" = "#E91E63")) +
+  labs(x = "", y = "Taux (%)") +
+  scale_y_continuous(expand = expansion(mult = c(0, 0.12))) +
   theme(legend.position = "none")
 ```
 
 Column {data-width=350}
 -----------------------------------------------------------------------
 
-### Sinistralite par age
-
-```{r}
-taux_age <- contrat %>%
-  group_by(classe_age) %>%
-  summarise(taux = mean(a_sinistre)*100, .groups = "drop")
-
-ggplot(taux_age, aes(x = classe_age, y = taux, fill = classe_age)) +
-  geom_col() +
-  geom_text(aes(label = paste0(round(taux,1), "%")), vjust = -0.3, size = 3) +
-  labs(x = "", y = "Taux (%)") +
-  theme(legend.position = "none")
-```
-
-### Sinistralite par sexe
-
-```{r}
-taux_sexe <- contrat %>%
-  group_by(sexe) %>%
-  summarise(taux = mean(a_sinistre)*100, nb = sum(a_sinistre), .groups = "drop")
-
-ggplot(taux_sexe, aes(x = sexe, y = taux, fill = sexe)) +
-  geom_col(width = 0.5) +
-  geom_text(aes(label = paste0(round(taux,1), "%")), vjust = -0.3) +
-  scale_fill_manual(values = c("Homme" = "#2196F3", "Femme" = "#E91E63")) +
-  labs(x = "", y = "Taux (%)") +
-  theme(legend.position = "none")
-```
-
-### Alimentation des vehicules
-
-```{r}
-ggplot(contrat, aes(x = fct_infreq(vhEnergy), fill = vhEnergy)) +
-  geom_bar() +
-  scale_fill_manual(values = c("Essence"="#FF9800", "Diesel"="#607D8B", "Electrique/Hybride"="#4CAF50")) +
-  labs(x = "", y = "") +
-  theme(legend.position = "none")
-```
-
-Column {data-width=300}
------------------------------------------------------------------------
-
-### Evolution annuelle
+### Évolution annuelle du taux de sinistralité
 
 ```{r}
 evol <- contrat %>%
   group_by(idxYear) %>%
-  summarise(taux = mean(a_sinistre)*100, .groups = "drop")
+  summarise(taux = round(mean(a_sinistre) * 100, 1), .groups = "drop")
 
 ggplot(evol, aes(x = idxYear, y = taux)) +
   geom_line(color = "steelblue", linewidth = 1.2) +
   geom_point(color = "steelblue", size = 3) +
-  geom_text(aes(label = paste0(round(taux,1), "%")), vjust = -1) +
-  labs(x = "Exercice", y = "Taux (%)")
+  geom_text(aes(label = paste0(taux, "%")), vjust = -1, size = 3.5) +
+  labs(x = "Exercice", y = "Taux (%)") +
+  scale_y_continuous(expand = expansion(mult = c(0.05, 0.15)))
 ```
 
-### Antecedents et risque
+### Antécédents et risque
 
 ```{r}
 taux_ant <- contrat %>%
   group_by(claimsAnt) %>%
-  summarise(taux = mean(a_sinistre)*100, .groups = "drop")
+  summarise(taux = round(mean(a_sinistre) * 100, 1), .groups = "drop")
 
-ggplot(taux_ant, aes(x = factor(claimsAnt), y = taux)) +
-  geom_col(fill = c("#4CAF50", "#FF9800", "#d32f2f")) +
-  geom_text(aes(label = paste0(round(taux,1), "%")), vjust = -0.3) +
-  labs(x = "Sinistres anterieurs", y = "Taux (%)")
+ggplot(taux_ant, aes(x = factor(claimsAnt), y = taux, fill = factor(claimsAnt))) +
+  geom_col(width = 0.6) +
+  geom_text(aes(label = paste0(taux, "%")), vjust = -0.3, size = 3.5) +
+  scale_fill_brewer(palette = "YlOrRd") +
+  labs(x = "Sinistres antérieurs", y = "Taux (%)") +
+  scale_y_continuous(expand = expansion(mult = c(0, 0.12))) +
+  theme(legend.position = "none")
+```
+
+### Répartition par alimentation
+
+```{r}
+ggplot(contrat, aes(x = fct_infreq(vhEnergy), fill = vhEnergy)) +
+  geom_bar(width = 0.6) +
+  scale_fill_manual(values = c("Essence" = "#FF9800", "Diesel" = "#607D8B",
+                                "Electrique/Hybride" = "#4CAF50")) +
+  labs(x = "", y = "Nombre") +
+  theme(legend.position = "none")
 ```
