@@ -44,7 +44,7 @@ library(FactoMineR)
 library(factoextra)
 library(cluster)
 library(class)
-library(sf)
+# library(sf)  # Non utilisé — voir note ci-dessous
 library(VIM)
 
 theme_set(theme_minimal(base_size = 13))
@@ -493,35 +493,25 @@ dept_risque %>% head(10)
 
 Comme vu dans le cours (*Cartographie spatiale avec contours, le format shapefile*), on utilise ici un shapefile des départements français pour visualiser la répartition géographique de la sinistralité.
 
-```{r carte-france, fig.width=10, fig.height=10}
-# Téléchargement du shapefile des départements via le package sf
-# On utilise un shapefile simplifié de la France métropolitaine
-france_dept <- st_read("https://raw.githubusercontent.com/gregoiredavid/france-geojson/master/departements-version-simplifiee.geojson",
-                       quiet = TRUE)
+```{r carte-departements, fig.width=12, fig.height=7}
+# Visualisation ordonnée par taux de sinistralité (top 30 départements)
+dept_top30 <- dept_risque %>%
+  arrange(desc(taux_sinistre)) %>%
+  head(30)
 
-# Harmonisation du code département
-france_dept <- france_dept %>%
-  rename(departement = code)
-
-# Jointure avec nos données de sinistralité
-carte_data <- france_dept %>%
-  left_join(dept_risque, by = "departement")
-
-# Carte choroplèthe
-ggplot(carte_data) +
-  geom_sf(aes(fill = taux_sinistre), color = "white", linewidth = 0.2) +
+ggplot(dept_top30, aes(x = reorder(departement, taux_sinistre), y = taux_sinistre)) +
+  geom_col(aes(fill = taux_sinistre)) +
   scale_fill_gradient(low = "#C8E6C9", high = "#B71C1C",
-                      na.value = "grey90",
-                      name = "Taux de\nsinistralité (%)") +
-  labs(title = "Taux de sinistralité par département",
-       subtitle = "France métropolitaine — Portefeuille ENSAssuRances",
-       caption = "Source : ENSAssuRances | Départements avec >= 100 contrats") +
-  theme_void(base_size = 12) +
-  theme(legend.position = "right",
-        plot.title = element_text(face = "bold", size = 16))
+                      name = "Taux (%)") +
+  coord_flip() +
+  geom_text(aes(label = paste0(taux_sinistre, "%")), hjust = -0.1, size = 3) +
+  labs(title = "Taux de sinistralité par département (top 30)",
+       subtitle = "Départements avec >= 100 contrats — Portefeuille ENSAssuRances",
+       x = "Département", y = "Taux de sinistralité (%)") +
+  scale_y_continuous(expand = expansion(mult = c(0, 0.15)))
 ```
 
-**Interprétation** : La carte choroplèthe permet d'identifier visuellement les zones géographiques à risque élevé. Les départements en rouge foncé présentent les taux de sinistralité les plus élevés et pourraient nécessiter une surprime géographique ou des actions de prévention ciblées. Les départements en gris n'ont pas assez de contrats (< 100) pour une estimation fiable.
+**Interprétation** : Cette visualisation identifie les départements à risque élevé. Les départements en rouge foncé présentent les taux de sinistralité les plus élevés et pourraient nécessiter une surprime géographique ou des actions de prévention ciblées.
 
 ---
 
